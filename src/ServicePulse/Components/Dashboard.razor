@@ -1,0 +1,261 @@
+@page "/"
+@rendermode InteractiveServer
+@inject UsageData Data
+@using System.Globalization
+
+<PageTitle>ServicePulse | Morning overview</PageTitle>
+
+<header class="top"><div class="shell"><strong>ServicePulse</strong>
+    <span>@(Data.IsSample ? "Sample dataset" : "Supplied dataset")</span></div></header>
+
+<main class="shell">
+    <div class="heading">
+        <div><h1>Morning overview</h1><p class="muted">@DisplayRange(from, to)</p></div>
+    </div>
+    <div class="filters">
+        <form class="date-filters" novalidate @onsubmit="ApplyDates" @onsubmit:preventDefault>
+            <div>
+                <label for="from">From</label>
+                <input id="from" type="date" @bind="draftFrom" @bind:after="ClearDateError"
+                       min="@IsoDate(Data.FirstDay)" max="@IsoDate(Data.LastDay)" required
+                       aria-invalid="@DateInvalid" aria-describedby="@DateErrorId" />
+            </div>
+            <div>
+                <label for="to">To</label>
+                <input id="to" type="date" @bind="draftTo" @bind:after="ClearDateError"
+                       min="@IsoDate(Data.FirstDay)" max="@IsoDate(Data.LastDay)" required
+                       aria-invalid="@DateInvalid" aria-describedby="@DateErrorId" />
+            </div>
+            <button type="submit">Apply dates</button>
+            @if (dateError is not null)
+            {
+                <p id="date-error" class="filter-message" role="alert">@dateError</p>
+            }
+        </form>
+        <div class="service-picker" @onkeydown="HandlePickerKey">
+            <span class="field-label" id="service-label">Service</span>
+            <button type="button" class="service-trigger" @ref="serviceTrigger" @onclick="TogglePicker"
+                    aria-labelledby="service-label service-value" aria-controls="service-options"
+                    aria-expanded="@(pickerOpen ? "true" : "false")">
+                <span id="service-value">@(service.Length == 0 ? "All services" : service)</span>
+            </button>
+            <div class="service-options" id="service-options" hidden="@(!pickerOpen)">
+                <input type="search" aria-label="Search services" placeholder="Search services"
+                       @ref="serviceSearchInput" @bind="serviceSearch" @bind:event="oninput" />
+                <ul>
+                    @foreach (var name in PickerOptions)
+                    {
+                        <li><button type="button" aria-pressed="@(service == name ? "true" : "false")"
+                                    @onclick="() => ChooseService(name)">@(name.Length == 0 ? "All services" : name)</button></li>
+                    }
+                </ul>
+                @if (!PickerOptions.Any())
+                {
+                    <p role="status">No matching services.</p>
+                }
+            </div>
+        </div>
+    </div>
+
+    @{
+        var rows = Data.Select(service, from, to).ToArray();
+        var totals = Totals.From(rows);
+        var trend = Data.FindDeterioration(service);
+    }
+    @if (trend is not null)
+    {
+        <aside class="alert" aria-label="Service to investigate">
+            <strong class="alert-label">Investigate</strong>
+            <h2>@trend.Service error rate rose</h2>
+            <p>@Rate(trend.Previous) to @Rate(trend.Current)
+                <strong>(+@Number(trend.Change) percentage points)</strong>.</p>
+            <p class="comparison">@DisplayRange(Data.WindowStart.AddDays(-7), Data.WindowStart.AddDays(-1))
+                compared with @DisplayRange(Data.WindowStart, Data.LastDay).</p>
+        </aside>
+    }
+
+    <dl class="metrics" aria-live="polite">
+        <div><dt>Requests</dt><dd>@Count(totals.Requests)</dd></div>
+        <div><dt>Errors</dt><dd>@Count(totals.Errors)</dd></div>
+        <div><dt>Error rate</dt><dd>@Rate(totals.ErrorRate)</dd></div>
+    </dl>
+
+    <section class="panel" aria-labelledby="breakdown">
+        <h2 id="breakdown">@(service.Length == 0 ? "Service breakdown" : "Daily breakdown")</h2>
+        <div class="table-wrap" role="region" aria-label="Usage breakdown" tabindex="0">
+            @if (service.Length == 0)
+            {
+                var services = Data.Services.Select(name => (Name: name,
+                    Totals: Totals.From(rows.Where(row => row.Service == name))));
+                var sortedServices = overviewSort.Column switch
+                {
+                    0 => Order(services, item => item.Name, overviewSort, StringComparer.Ordinal),
+                    1 => Order(services, item => item.Totals.Requests, overviewSort),
+                    3 => Order(services, item => item.Totals.ErrorRate, overviewSort),
+                    4 => Order(services, item => item.Totals.Days, overviewSort),
+                    _ => Order(services, item => item.Totals.Errors, overviewSort)
+                };
+                <table>
+                    <thead><tr>
+                        @foreach (var (label, column) in OverviewColumns.Select((label, column) => (label, column)))
+                        {
+                            <SortHeader Label="@label" Active="@(overviewSort.Column == column)"
+                                        Descending="@overviewSort.Descending" OnSort="() => overviewSort = overviewSort.Toggle(column)" />
+                        }
+                    </tr></thead>
+                    <tbody>
+                        @foreach (var item in sortedServices)
+                        {
+                            <tr><th scope="row">@item.Name</th><td>@Count(item.Totals.Requests)</td>
+                                <td>@Count(item.Totals.Errors)</td><td>@Rate(item.Totals.ErrorRate)</td>
+                                <td>@item.Totals.Days / @SelectedDays</td></tr>
+                        }
+                    </tbody>
+                </table>
+            }
+            else
+            {
+                var byDay = rows.ToLookup(row => row.Date);
+                var daily = Enumerable.Range(0, SelectedDays).Select(offset => to.AddDays(-offset))
+                    .SelectMany(day => byDay[day].DefaultIfEmpty().Select(row => (Day: day, Row: row)));
+                var sortedDaily = dailySort.Column switch
+                {
+                    1 => Order(daily, item => item.Row?.Region, dailySort, StringComparer.Ordinal),
+                    2 => Order(daily, item => item.Row?.Requests, dailySort),
+                    3 => Order(daily, item => item.Row?.Errors, dailySort),
+                    4 => Order(daily, item => item.Row is { } row ? Totals.Rate(row.Requests, row.Errors) : null, dailySort),
+                    5 => Order(daily, item => item.Row?.P95Ms, dailySort),
+                    _ => Order(daily, item => item.Day, dailySort)
+                };
+                <table>
+                    <thead><tr>
+                        @foreach (var (label, column) in DailyColumns.Select((label, column) => (label, column)))
+                        {
+                            <SortHeader Label="@label" Active="@(dailySort.Column == column)"
+                                        Descending="@dailySort.Descending" OnSort="() => dailySort = dailySort.Toggle(column)" />
+                        }
+                    </tr></thead>
+                    <tbody>
+                        @foreach (var (day, row) in sortedDaily)
+                        {
+                            if (row is null)
+                            {
+                                <tr><th scope="row">@day.ToString("MMM d")</th><td colspan="5">No usable data</td></tr>
+                            }
+                            else
+                            {
+                                <tr><th scope="row">@row.Date.ToString("MMM d")</th><td>@row.Region</td>
+                                    <td>@Count(row.Requests)</td><td>@Count(row.Errors)</td>
+                                    <td>@Rate(Totals.Rate(row.Requests, row.Errors))</td>
+                                    <td>@(row.P95Ms is int latency ? $"{Count(latency)} ms" : "Unavailable")</td></tr>
+                            }
+                        }
+                    </tbody>
+                </table>
+            }
+        </div>
+    </section>
+
+    <details class="quality">
+        <summary>Data quality · full dataset</summary>
+        <p>@Data.Quality.DuplicateRows duplicate rows removed, @Data.Quality.ConflictingRows conflicting rows excluded,
+            @Data.Quality.MissingServiceDays service-days without usable data, @Data.Quality.MissingLatencyRows rows without
+            p95 and @Data.Quality.NegativeCostRows negative costs flagged.</p>
+    </details>
+</main>
+
+@code {
+    private static readonly string[] OverviewColumns = ["Service", "Requests", "Errors", "Error rate", "Days reported"];
+    private static readonly string[] DailyColumns = ["Date", "Region", "Requests", "Errors", "Error rate", "Daily p95"];
+    private SortState overviewSort = new(2, true);
+    private SortState dailySort = new(0, true);
+
+    private readonly record struct SortState(int Column, bool Descending)
+    {
+        public SortState Toggle(int column) => new(column, Column == column && !Descending);
+    }
+
+    private static IEnumerable<T> Order<T, TKey>(IEnumerable<T> source, Func<T, TKey> key,
+        SortState sort, IComparer<TKey>? comparer = null)
+    {
+        var availableFirst = source.OrderBy(item => key(item) is null);
+        return sort.Descending
+            ? availableFirst.ThenByDescending(key, comparer)
+            : availableFirst.ThenBy(key, comparer);
+    }
+
+    private string service = "";
+    private string serviceSearch = "";
+    private bool pickerOpen;
+    private bool focusServiceSearch;
+    private ElementReference serviceTrigger;
+    private ElementReference serviceSearchInput;
+    private IEnumerable<string> PickerOptions => Data.Services.Prepend("")
+        .Where(name => (name.Length == 0 ? "All services" : name)
+            .Contains(serviceSearch.Trim(), StringComparison.OrdinalIgnoreCase));
+    private DateOnly from;
+    private DateOnly to;
+    private DateOnly? draftFrom;
+    private DateOnly? draftTo;
+    private string? dateError;
+    private string? DateInvalid => dateError is null ? null : "true";
+    private string? DateErrorId => dateError is null ? null : "date-error";
+    private int SelectedDays => to.DayNumber - from.DayNumber + 1;
+
+    protected override void OnInitialized()
+    {
+        draftFrom = from = Data.WindowStart;
+        draftTo = to = Data.LastDay;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (focusServiceSearch)
+        {
+            focusServiceSearch = false;
+            await serviceSearchInput.FocusAsync();
+        }
+    }
+
+    private void TogglePicker()
+    {
+        pickerOpen = !pickerOpen;
+        serviceSearch = "";
+        focusServiceSearch = pickerOpen;
+    }
+
+    private async Task ChooseService(string name)
+    {
+        service = name;
+        await ClosePicker();
+    }
+
+    private Task HandlePickerKey(KeyboardEventArgs args) =>
+        pickerOpen && args.Key == "Escape" ? ClosePicker() : Task.CompletedTask;
+
+    private async Task ClosePicker()
+    {
+        pickerOpen = false;
+        await serviceTrigger.FocusAsync();
+    }
+
+    private void ApplyDates()
+    {
+        dateError = Data.ValidateDashboardDates(draftFrom, draftTo);
+        if (dateError is null && draftFrom is DateOnly start && draftTo is DateOnly end)
+        {
+            from = start;
+            to = end;
+        }
+    }
+
+    private void ClearDateError() => dateError = null;
+
+    private static string IsoDate(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    private static string DisplayRange(DateOnly start, DateOnly end) => start == end
+        ? end.ToString("MMM d, yyyy")
+        : $"{start.ToString(start.Year == end.Year ? "MMM d" : "MMM d, yyyy")} – {end:MMM d, yyyy}";
+    private static string Count(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
+    private static string Number(decimal value) => value.ToString("0.00", CultureInfo.InvariantCulture);
+    private static string Rate(decimal? value) => value is decimal rate ? $"{Number(rate)}%" : "Unavailable";
+}
